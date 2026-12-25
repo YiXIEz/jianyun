@@ -20,27 +20,49 @@ type Config struct {
 	S3AccessKeyID   string
 	S3SecretKey     string
 	S3PublicBaseURL string
+	S3DirectUpload  bool
 	WebDistDir      string
 	MaxUploadMB     int64
 }
 
-// Load reads optional .env file and environment variables.
+// Load reads optional .env/.env.local files and environment variables.
 func Load() *Config {
 	loadDotEnv(".env")
+	loadDotEnv(".env.local")
+	loadDotEnv("../.env.local")
+
+	s3Endpoint := firstEnv("S3_ENDPOINT", "AWS_ENDPOINT_URL_S3")
+	s3Region := firstEnv("S3_REGION", "AWS_REGION")
+	if s3Region == "" {
+		s3Region = "auto"
+	}
+	s3AccessKey := firstEnv("S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID")
+	s3SecretKey := firstEnv("S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY")
+	s3Bucket := envOr("S3_BUCKET", "uploads")
+
+	storageDriver := strings.ToLower(strings.TrimSpace(os.Getenv("STORAGE_DRIVER")))
+	if storageDriver == "" {
+		if s3Endpoint != "" && s3AccessKey != "" && s3SecretKey != "" {
+			storageDriver = "s3"
+		} else {
+			storageDriver = "local"
+		}
+	}
 
 	cfg := &Config{
 		Port:            envOr("PORT", "8080"),
 		APIToken:        envOr("API_TOKEN", "jianyun-dev-token"),
 		DBDriver:        strings.ToLower(envOr("DB_DRIVER", "sqlite")),
 		DBDSN:           envOr("DB_DSN", "./data/jianyun.db"),
-		StorageDriver:   strings.ToLower(envOr("STORAGE_DRIVER", "local")),
+		StorageDriver:   storageDriver,
 		LocalStorageDir: envOr("LOCAL_STORAGE_DIR", "./data/uploads"),
-		S3Endpoint:      os.Getenv("S3_ENDPOINT"),
-		S3Region:        envOr("S3_REGION", "auto"),
-		S3Bucket:        os.Getenv("S3_BUCKET"),
-		S3AccessKeyID:   os.Getenv("S3_ACCESS_KEY_ID"),
-		S3SecretKey:     os.Getenv("S3_SECRET_ACCESS_KEY"),
+		S3Endpoint:      s3Endpoint,
+		S3Region:        s3Region,
+		S3Bucket:        s3Bucket,
+		S3AccessKeyID:   s3AccessKey,
+		S3SecretKey:     s3SecretKey,
 		S3PublicBaseURL: strings.TrimRight(os.Getenv("S3_PUBLIC_BASE_URL"), "/"),
+		S3DirectUpload:  strings.EqualFold(os.Getenv("S3_DIRECT_UPLOAD"), "true") || os.Getenv("S3_DIRECT_UPLOAD") == "1",
 		WebDistDir:      envOr("WEB_DIST_DIR", "../web/dist"),
 		MaxUploadMB:     envInt64Or("MAX_UPLOAD_MB", 200),
 	}
@@ -56,6 +78,15 @@ func Load() *Config {
 	}
 
 	return cfg
+}
+
+func firstEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func envOr(key, fallback string) string {

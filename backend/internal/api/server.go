@@ -231,7 +231,7 @@ func (s *Server) handlePresignUpload(c *gin.Context) {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": fmt.Sprintf("file exceeds %dMB limit", s.cfg.MaxUploadMB)})
 		return
 	}
-	if s.storage.Mode() != "s3" {
+	if s.storage.Mode() != "s3" || !s.cfg.S3DirectUpload {
 		c.JSON(http.StatusOK, gin.H{
 			"mode":       "multipart",
 			"upload_url": "/api/v1/items/upload",
