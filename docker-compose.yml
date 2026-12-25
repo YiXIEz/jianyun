@@ -1,0 +1,13 @@
+services:
+  jianyun:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: jianyun
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - ./backend/.env
+    volumes:
+      - ./backend/data:/app/data

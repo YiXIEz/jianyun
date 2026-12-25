@@ -1,0 +1,17 @@
+# Backend
+backend/data/
+backend/.env
+backend/jianyun-server
+
+# Web
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# macOS Swift
+desktop-mac/.build/
+desktop-mac/.swiftpm/
+desktop-mac/dist/
+
+# OS
+.DS_Store
