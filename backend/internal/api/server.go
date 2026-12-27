@@ -239,7 +239,7 @@ func (s *Server) handlePresignUpload(c *gin.Context) {
 		return
 	}
 
-	key := buildObjectKey(req.FileName)
+	key := buildObjectKey(s.cfg.S3KeyPrefix, req.FileName)
 	uploadURL, err := s.storage.PresignPut(c.Request.Context(), key, req.MimeType, 15*time.Minute)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -325,7 +325,7 @@ func (s *Server) handleMultipartUpload(c *gin.Context) {
 		}
 	}
 
-	key := buildObjectKey(fh.Filename)
+	key := buildObjectKey(s.cfg.S3KeyPrefix, fh.Filename)
 	if err := s.storage.Put(c.Request.Context(), key, f, fh.Size, mimeType); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "storage upload failed: " + err.Error()})
 		return
@@ -499,13 +499,17 @@ func (s *Server) handleSSE(c *gin.Context) {
 	}
 }
 
-func buildObjectKey(fileName string) string {
+func buildObjectKey(prefix, fileName string) string {
 	ext := strings.ToLower(filepath.Ext(fileName))
 	if len(ext) > 16 {
 		ext = ""
 	}
 	now := time.Now().UTC()
-	return fmt.Sprintf("%04d/%02d/%s%s", now.Year(), now.Month(), uuid.NewString(), ext)
+	rel := fmt.Sprintf("%04d/%02d/%s%s", now.Year(), now.Month(), uuid.NewString(), ext)
+	if prefix != "" {
+		return prefix + "/" + rel
+	}
+	return rel
 }
 
 func detectItemType(mimeType, fileName string) model.ItemType {

@@ -147,9 +147,19 @@ func newS3Storage(ctx context.Context, cfg *config.Config) (*S3Storage, error) {
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
 
+	presignBase := client
+	if cfg.S3PublicEndpoint != "" && cfg.S3PublicEndpoint != cfg.S3Endpoint {
+		presignBase = s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+			o.BaseEndpoint = aws.String(cfg.S3PublicEndpoint)
+			o.UsePathStyle = true
+			o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+			o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+		})
+	}
+
 	return &S3Storage{
 		client:        client,
-		presignClient: s3.NewPresignClient(client),
+		presignClient: s3.NewPresignClient(presignBase),
 		bucket:        cfg.S3Bucket,
 		publicBaseURL: cfg.S3PublicBaseURL,
 	}, nil
