@@ -73,14 +73,13 @@ func Load() *Config {
 		MaxUploadMB:      envInt64Or("MAX_UPLOAD_MB", 200),
 	}
 
-	if cfg.DBDriver == "postgres" && strings.HasPrefix(cfg.DBDSN, "./") {
-		if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
-			cfg.DBDSN = dsn
+	if dsn := strings.TrimSpace(os.Getenv("DATABASE_URL")); dsn != "" {
+		if cfg.DBDriver == "postgres" || strings.TrimSpace(os.Getenv("DB_DRIVER")) == "" {
+			cfg.DBDriver = "postgres"
+			if !strings.HasPrefix(cfg.DBDSN, "postgres://") && !strings.HasPrefix(cfg.DBDSN, "postgresql://") {
+				cfg.DBDSN = dsn
+			}
 		}
-	}
-	if os.Getenv("DATABASE_URL") != "" && os.Getenv("DB_DRIVER") == "" {
-		cfg.DBDriver = "postgres"
-		cfg.DBDSN = os.Getenv("DATABASE_URL")
 	}
 
 	return cfg

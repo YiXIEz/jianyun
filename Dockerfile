@@ -21,7 +21,6 @@ COPY --from=go-builder /jianyun-server /app/jianyun-server
 COPY --from=web-builder /src/web/dist /app/web/dist
 ENV PORT=8080
 ENV WEB_DIST_DIR=/app/web/dist
-ENV DB_DSN=/app/data/jianyun.db
 ENV LOCAL_STORAGE_DIR=/app/data/uploads
 EXPOSE 8080
 CMD ["/app/jianyun-server"]
