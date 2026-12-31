@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"jianyun/backend/internal/config"
@@ -117,6 +118,7 @@ func (l *LocalStorage) PresignGet(context.Context, string, string, bool, time.Du
 // S3Storage works with Cloudflare R2 (10GB free), Backblaze B2, MinIO, AWS S3, etc.
 type S3Storage struct {
 	client        *s3.Client
+	uploader      *manager.Uploader
 	presignClient *s3.PresignClient
 	bucket        string
 	publicBaseURL string
@@ -157,8 +159,14 @@ func newS3Storage(ctx context.Context, cfg *config.Config) (*S3Storage, error) {
 		})
 	}
 
+	uploader := manager.NewUploader(client, func(u *manager.Uploader) {
+		u.PartSize = 5 * 1024 * 1024 // 5MB chunks for streaming multipart upload
+		u.Concurrency = 4
+	})
+
 	return &S3Storage{
 		client:        client,
+		uploader:      uploader,
 		presignClient: s3.NewPresignClient(presignBase),
 		bucket:        cfg.S3Bucket,
 		publicBaseURL: cfg.S3PublicBaseURL,
@@ -173,13 +181,15 @@ func (s *S3Storage) Put(ctx context.Context, key string, r io.Reader, size int64
 		Key:    aws.String(key),
 		Body:   r,
 	}
-	if size > 0 {
-		input.ContentLength = aws.Int64(size)
-	}
 	if contentType != "" {
 		input.ContentType = aws.String(contentType)
 	}
-	_, err := s.client.PutObject(ctx, input)
+	if size > 0 {
+		input.ContentLength = aws.Int64(size)
+		_, err := s.client.PutObject(ctx, input)
+		return err
+	}
+	_, err := s.uploader.Upload(ctx, input)
 	return err
 }
 

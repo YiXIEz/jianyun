@@ -20,6 +20,14 @@ export interface ClientConfig {
   device: string
 }
 
+export interface UploadProgress {
+  fileName: string
+  loaded: number
+  total: number
+  percent: number
+  speedBps: number
+}
+
 const STORAGE_KEY = 'jianyun_config_v1'
 
 export function loadConfig(): ClientConfig {
@@ -122,55 +130,175 @@ export async function sendText(cfg: ClientConfig, content: string): Promise<Sync
   })
 }
 
-export async function uploadFile(cfg: ClientConfig, file: File, caption = ''): Promise<SyncItem> {
-  // 1. Ask backend whether to use S3/R2 direct presigned PUT or multipart upload
-  const presign = await request<{ mode: 'presigned' | 'multipart'; upload_url: string; file_key?: string }>(
-    cfg,
-    '/api/v1/uploads/presign',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        file_name: file.name,
-        mime_type: file.type || 'application/octet-stream',
-        file_size: file.size,
-      }),
-    },
-  )
-
-  if (presign.mode === 'presigned' && presign.file_key) {
-    const putRes = await fetch(presign.upload_url, {
-      method: 'PUT',
-      headers: { 'Content-Type': file.type || 'application/octet-stream' },
-      body: file,
-    })
-    if (!putRes.ok) {
-      throw new Error(`直传云存储失败 (${putRes.status})`)
+function xhrUpload(
+  url: string,
+  method: 'POST' | 'PUT',
+  body: Document | XMLHttpRequestBodyInit,
+  headers: Record<string, string>,
+  fileName: string,
+  fallbackTotal: number,
+  onProgress?: (p: UploadProgress) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open(method, url, true)
+    for (const [k, v] of Object.entries(headers)) {
+      xhr.setRequestHeader(k, v)
     }
-    return request<SyncItem>(cfg, '/api/v1/items/file', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        file_key: presign.file_key,
-        file_name: file.name,
-        mime_type: file.type || 'application/octet-stream',
-        file_size: file.size,
-        content: caption,
-        device: cfg.device,
-      }),
-    })
+
+    const startTime = performance.now()
+    let lastLoaded = 0
+    let lastTime = startTime
+    let smoothSpeed = 0
+
+    xhr.upload.onprogress = (ev) => {
+      const total = ev.lengthComputable && ev.total > 0 ? ev.total : fallbackTotal
+      const loaded = ev.loaded
+      const now = performance.now()
+      const dt = (now - lastTime) / 1000
+      if (dt >= 0.25) {
+        const instSpeed = (loaded - lastLoaded) / dt
+        smoothSpeed = smoothSpeed === 0 ? instSpeed : smoothSpeed * 0.6 + instSpeed * 0.4
+        lastLoaded = loaded
+        lastTime = now
+      } else if (smoothSpeed === 0 && now > startTime) {
+        smoothSpeed = loaded / ((now - startTime) / 1000)
+      }
+      const percent = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0
+      onProgress?.({ fileName, loaded, total, percent, speedBps: Math.max(0, smoothSpeed) })
+    }
+
+    xhr.onload = () => {
+      if (xhr.status === 401) {
+        reject(new Error('UNAUTHORIZED'))
+        return
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.({
+          fileName,
+          loaded: fallbackTotal,
+          total: fallbackTotal,
+          percent: 100,
+          speedBps: smoothSpeed,
+        })
+        resolve(xhr.responseText)
+      } else {
+        let msg = `上传失败 (${xhr.status})`
+        try {
+          const parsed = JSON.parse(xhr.responseText)
+          if (parsed.error) msg = parsed.error
+        } catch {
+          // ignore
+        }
+        reject(new Error(msg))
+      }
+    }
+
+    xhr.onerror = () => reject(new Error('网络错误，上传中断'))
+    xhr.onabort = () => reject(new Error('ABORTED'))
+
+    if (signal) {
+      if (signal.aborted) {
+        xhr.abort()
+        return
+      }
+      signal.addEventListener('abort', () => xhr.abort(), { once: true })
+    }
+
+    xhr.send(body)
+  })
+}
+
+let cachedDirectUpload: { serverUrl: string; enabled: boolean } | null = null
+
+async function isDirectUploadEnabled(cfg: ClientConfig): Promise<boolean> {
+  if (cachedDirectUpload && cachedDirectUpload.serverUrl === cfg.serverUrl) {
+    return cachedDirectUpload.enabled
+  }
+  try {
+    const res = await fetch(apiUrl(cfg, '/api/v1/health'))
+    if (res.ok) {
+      const data = await res.json()
+      const enabled = Boolean(data.direct_upload)
+      cachedDirectUpload = { serverUrl: cfg.serverUrl, enabled }
+      return enabled
+    }
+  } catch {
+    // ignore
+  }
+  return false
+}
+
+export async function uploadFile(
+  cfg: ClientConfig,
+  file: File,
+  caption = '',
+  opts?: { onProgress?: (p: UploadProgress) => void; signal?: AbortSignal },
+): Promise<SyncItem> {
+  const direct = await isDirectUploadEnabled(cfg)
+
+  if (direct) {
+    const presign = await request<{ mode: 'presigned' | 'multipart'; upload_url: string; file_key?: string }>(
+      cfg,
+      '/api/v1/uploads/presign',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_name: file.name,
+          mime_type: file.type || 'application/octet-stream',
+          file_size: file.size,
+        }),
+      },
+    )
+
+    if (presign.mode === 'presigned' && presign.file_key) {
+      await xhrUpload(
+        presign.upload_url,
+        'PUT',
+        file,
+        { 'Content-Type': file.type || 'application/octet-stream' },
+        file.name,
+        file.size,
+        opts?.onProgress,
+        opts?.signal,
+      )
+      return request<SyncItem>(cfg, '/api/v1/items/file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_key: presign.file_key,
+          file_name: file.name,
+          mime_type: file.type || 'application/octet-stream',
+          file_size: file.size,
+          content: caption,
+          device: cfg.device,
+        }),
+      })
+    }
   }
 
-  // Multipart fallback (local storage mode)
+  // Streaming multipart upload directly to Go backend (no redundant presign round-trip)
   const form = new FormData()
-  form.append('file', file)
   form.append('device', cfg.device)
   if (caption) form.append('content', caption)
+  form.append('file', file)
 
-  return request<SyncItem>(cfg, '/api/v1/items/upload', {
-    method: 'POST',
-    body: form,
-  })
+  const raw = await xhrUpload(
+    apiUrl(cfg, '/api/v1/items/upload'),
+    'POST',
+    form,
+    {
+      Authorization: `Bearer ${cfg.token}`,
+      'X-Device-Name': cfg.device,
+    },
+    file.name,
+    file.size,
+    opts?.onProgress,
+    opts?.signal,
+  )
+  return JSON.parse(raw) as SyncItem
 }
 
 export async function setPinned(cfg: ClientConfig, id: string, pinned: boolean): Promise<SyncItem> {

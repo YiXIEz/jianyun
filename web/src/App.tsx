@@ -19,6 +19,7 @@ import {
 import {
   ClientConfig,
   SyncItem,
+  UploadProgress,
   deleteItem,
   listItems,
   loadConfig,
@@ -67,6 +68,7 @@ export default function App() {
   const [query, setQuery] = useState('')
   const [draft, setDraft] = useState('')
   const [sending, setSending] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null)
   const [dragging, setDragging] = useState(false)
 
   const [copiedId, setCopiedId] = useState<string | null>(null)
@@ -77,6 +79,7 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement>(null)
   const toastTimer = useRef<number | null>(null)
+  const uploadAbortRef = useRef<AbortController | null>(null)
 
   const showToast = useCallback((msg: string) => {
     setToast(msg)
@@ -162,16 +165,34 @@ export default function App() {
   const handleFiles = async (files: FileList | File[]) => {
     const list = Array.from(files)
     if (list.length === 0 || sending) return
+    const controller = new AbortController()
+    uploadAbortRef.current = controller
     try {
       setSending(true)
       for (const file of list) {
-        const created = await uploadFile(cfg, file)
+        setUploadProgress({
+          fileName: file.name,
+          loaded: 0,
+          total: file.size,
+          percent: 0,
+          speedBps: 0,
+        })
+        const created = await uploadFile(cfg, file, '', {
+          onProgress: (p) => setUploadProgress(p),
+          signal: controller.signal,
+        })
         setItems((prev) => (prev.some((x) => x.id === created.id) ? prev : [created, ...prev]))
       }
       showToast(list.length === 1 ? `已上传 ${list[0].name}` : `已上传 ${list.length} 个文件`)
     } catch (err: any) {
-      showToast(err?.message || '上传失败')
+      if (err?.message === 'ABORTED') {
+        showToast('已取消上传')
+      } else {
+        showToast(err?.message || '上传失败')
+      }
     } finally {
+      uploadAbortRef.current = null
+      setUploadProgress(null)
       setSending(false)
     }
   }
@@ -352,6 +373,41 @@ export default function App() {
               <span>{sending ? '发送中...' : '发送'}</span>
             </button>
           </div>
+
+          {uploadProgress && (
+            <div className="mt-2.5 pt-2.5 border-t border-slate-100 flex flex-col gap-1.5">
+              <div className="flex items-center justify-between text-xs gap-2">
+                <span className="text-slate-700 font-medium truncate">
+                  正在上传：{uploadProgress.fileName}
+                </span>
+                <div className="flex items-center gap-2 shrink-0 text-slate-500">
+                  <span>
+                    {formatSize(uploadProgress.loaded)} / {formatSize(uploadProgress.total)}
+                  </span>
+                  {uploadProgress.speedBps > 0 && (
+                    <span className="text-blue-600 font-medium">
+                      {formatSize(uploadProgress.speedBps)}/s
+                    </span>
+                  )}
+                  <span className="font-semibold text-slate-700">{uploadProgress.percent}%</span>
+                  <button
+                    type="button"
+                    onClick={() => uploadAbortRef.current?.abort()}
+                    className="text-slate-400 hover:text-red-600 transition"
+                    title="取消上传"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-blue-600 rounded-full transition-all duration-150"
+                  style={{ width: `${uploadProgress.percent}%` }}
+                />
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Search & Tabs */}

@@ -132,10 +132,11 @@ func (s *Server) authMiddleware() gin.HandlerFunc {
 
 func (s *Server) handleHealth(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
-		"ok":      true,
-		"name":    "jianyun",
-		"db":      s.store.Driver(),
-		"storage": s.storage.Mode(),
+		"ok":            true,
+		"name":          "jianyun",
+		"db":            s.store.Driver(),
+		"storage":       s.storage.Mode(),
+		"direct_upload": s.storage.Mode() == "s3" && s.cfg.S3DirectUpload,
 	})
 }
 
@@ -298,42 +299,104 @@ func (s *Server) handleFinalizeFile(c *gin.Context) {
 	c.JSON(http.StatusCreated, item)
 }
 
+type countingLimitReader struct {
+	r     io.Reader
+	limit int64
+	n     int64
+}
+
+var errUploadTooLarge = errors.New("upload exceeds limit")
+
+func (cr *countingLimitReader) Read(p []byte) (int, error) {
+	n, err := cr.r.Read(p)
+	cr.n += int64(n)
+	if cr.n > cr.limit {
+		return 0, errUploadTooLarge
+	}
+	return n, err
+}
+
 func (s *Server) handleMultipartUpload(c *gin.Context) {
-	fh, err := c.FormFile("file")
+	mr, err := c.Request.MultipartReader()
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "file field is required"})
-		return
-	}
-	if fh.Size > s.cfg.MaxUploadMB*1024*1024 {
-		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": fmt.Sprintf("file exceeds %dMB limit", s.cfg.MaxUploadMB)})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "multipart form required"})
 		return
 	}
 
-	f, err := fh.Open()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	defer f.Close()
+	maxBytes := s.cfg.MaxUploadMB * 1024 * 1024
+	device := strings.TrimSpace(c.GetHeader("X-Device-Name"))
+	content := ""
 
-	mimeType := fh.Header.Get("Content-Type")
-	if mimeType == "" || mimeType == "application/octet-stream" {
-		if extMime := mime.TypeByExtension(filepath.Ext(fh.Filename)); extMime != "" {
-			mimeType = extMime
-		} else {
-			mimeType = "application/octet-stream"
+	var (
+		uploaded bool
+		key      string
+		fileName string
+		mimeType string
+		fileSize int64
+	)
+
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			if uploaded {
+				_ = s.storage.Delete(c.Request.Context(), key)
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"error": "read multipart failed: " + err.Error()})
+			return
+		}
+
+		formName := part.FormName()
+		switch formName {
+		case "device":
+			b, _ := io.ReadAll(io.LimitReader(part, 256))
+			if v := strings.TrimSpace(string(b)); v != "" {
+				device = v
+			}
+			_ = part.Close()
+		case "content":
+			b, _ := io.ReadAll(io.LimitReader(part, 64*1024))
+			content = strings.TrimSpace(string(b))
+			_ = part.Close()
+		case "file":
+			fileName = filepath.Base(part.FileName())
+			if fileName == "" || fileName == "." {
+				fileName = "upload.bin"
+			}
+			mimeType = part.Header.Get("Content-Type")
+			if mimeType == "" || mimeType == "application/octet-stream" {
+				if extMime := mime.TypeByExtension(filepath.Ext(fileName)); extMime != "" {
+					mimeType = extMime
+				} else {
+					mimeType = "application/octet-stream"
+				}
+			}
+
+			key = buildObjectKey(s.cfg.S3KeyPrefix, fileName)
+			cr := &countingLimitReader{r: part, limit: maxBytes}
+			putErr := s.storage.Put(c.Request.Context(), key, cr, 0, mimeType)
+			_ = part.Close()
+			if putErr != nil {
+				_ = s.storage.Delete(c.Request.Context(), key)
+				if errors.Is(putErr, errUploadTooLarge) {
+					c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": fmt.Sprintf("file exceeds %dMB limit", s.cfg.MaxUploadMB)})
+					return
+				}
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "storage upload failed: " + putErr.Error()})
+				return
+			}
+			fileSize = cr.n
+			uploaded = true
+		default:
+			_ = part.Close()
 		}
 	}
 
-	key := buildObjectKey(s.cfg.S3KeyPrefix, fh.Filename)
-	if err := s.storage.Put(c.Request.Context(), key, f, fh.Size, mimeType); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "storage upload failed: " + err.Error()})
+	if !uploaded {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "file field is required"})
 		return
-	}
-
-	device := strings.TrimSpace(c.PostForm("device"))
-	if device == "" {
-		device = strings.TrimSpace(c.GetHeader("X-Device-Name"))
 	}
 	if device == "" {
 		device = "Web"
@@ -341,12 +404,12 @@ func (s *Server) handleMultipartUpload(c *gin.Context) {
 
 	item := &model.Item{
 		ID:        uuid.NewString(),
-		Type:      detectItemType(mimeType, fh.Filename),
-		Content:   strings.TrimSpace(c.PostForm("content")),
+		Type:      detectItemType(mimeType, fileName),
+		Content:   content,
 		FileKey:   key,
-		FileName:  filepath.Base(fh.Filename),
+		FileName:  fileName,
 		MimeType:  mimeType,
-		FileSize:  fh.Size,
+		FileSize:  fileSize,
 		Device:    device,
 		Pinned:    false,
 		CreatedAt: time.Now().UnixMilli(),
